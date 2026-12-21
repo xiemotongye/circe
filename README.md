@@ -20,6 +20,11 @@ Circe input.a output.a
 Circe path/to/ipa_directory
 ```
 
+IPA mode walks every bundle recursively (the app, `Frameworks/*.framework`,
+`Frameworks/*.dylib`, `PlugIns/*.appex`, `Extensions/*.appex` and the frameworks
+nested inside extensions), removes `embedded.mobileprovision`, and ad-hoc re-signs
+each bundle from the innermost outwards. Entitlements are not carried over.
+
 ## Bazel integration
 
 Add via bzlmod:

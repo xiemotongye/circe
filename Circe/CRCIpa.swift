@@ -7,63 +7,105 @@
 
 import Foundation
 
+/// Converts an unpacked arm64 iOS app (an IPA directory or a `Payload` directory)
+/// to arm64 iOS Simulator in place.
+///
+/// Every bundle is handled recursively: the app itself, `Frameworks/*.framework`,
+/// `Frameworks/*.dylib`, `PlugIns/*.appex` and `Extensions/*.appex`, including the
+/// `Frameworks` nested inside each extension. Mach-O binaries are rewritten without
+/// signing, `embedded.mobileprovision` is removed, and signing then runs once per
+/// bundle from the innermost outwards, so each outer seal covers the already
+/// converted inner bundles.
+///
+/// Entitlements are not carried over: bundles are re-signed ad-hoc without them.
 class CRCIpa {
-    static func convertIpa(_ path: String) throws  {
-        let fileManager = FileManager.default
-        var payloadPath: String
-        if fileManager.fileExists(atPath: path + "/Payload") {
-            payloadPath = path + "/Payload"
-        } else {
-            payloadPath = path
-        }
-        var contents = try fileManager.contentsOfDirectory(atPath: payloadPath)
-        let appFiles = contents.filter { $0.hasSuffix(".app") }
-        if appFiles.count == 0 {
+    private static let fileManager = FileManager.default
+
+    static func convertIpa(_ path: String) throws {
+        let payloadPath = fileManager.fileExists(atPath: path + "/Payload") ? path + "/Payload" : path
+        let appPaths = try fileManager.contentsOfDirectory(atPath: payloadPath)
+            .filter { $0.hasSuffix(".app") }
+            .sorted()
+            .map { payloadPath + "/" + $0 }
+        if appPaths.isEmpty {
             throw CRCError.appNotfound
-        } else {
-            for appFile in appFiles {
-                let appMachO = appFile.split(separator: ".")[0]
-                let appPath = payloadPath + "/" + appFile
-                
-                // convert dylibs & frameworks
-                let frameworkPath = appPath + "/Frameworks"
-                if fileManager.fileExists(atPath: frameworkPath) {
-                    contents = try fileManager.contentsOfDirectory(atPath: frameworkPath)
-                    let dylibs = contents.filter { $0.hasSuffix(".dylib") }
-                    for dylib in dylibs {
-                        try CRCMacho.convertMacho(frameworkPath + "/" + dylib)
-                    }
-                    let frameworks = contents.filter { $0.hasSuffix(".framework") }
-                    for framework in frameworks {
-                        let frameworkMachO = framework.split(separator: ".")[0]
-                        try CRCMacho.convertMacho(frameworkPath + "/" + framework + "/" + frameworkMachO)
-                        
-                        let InfoPlistPath = frameworkPath + "/" + framework + "/Info.plist"
-                        if fileManager.fileExists(atPath: InfoPlistPath) {
-                            try CRCInfoPlist.convertInfoPlist(InfoPlistPath)
-                        }
-                    }
-                }
-                // convert plugins
-                let pluginPath = appPath + "/PlugIns"
-                if fileManager.fileExists(atPath: pluginPath) {
-                    contents = try fileManager.contentsOfDirectory(atPath: pluginPath)
-                    let appexs = contents.filter { $0.hasSuffix(".appex") }
-                    for appex in appexs {
-                        let appexMachO = appex.split(separator: ".")[0]
-                        try CRCMacho.convertMacho(pluginPath + "/" + appex + "/" + appexMachO)
-                        
-                        let InfoPlistPath = pluginPath + "/" + appex + "/Info.plist"
-                        if fileManager.fileExists(atPath: InfoPlistPath) {
-                            try CRCInfoPlist.convertInfoPlist(InfoPlistPath)
-                        }
-                    }
-                }
-                
-                // convert main Mach-O
-                try CRCMacho.convertMacho(appPath + "/" + appMachO)
-                try CRCInfoPlist.convertInfoPlist(appPath + "/Info.plist")
-            }
         }
+        for appPath in appPaths {
+            try convertBundle(appPath)
+        }
+    }
+
+    /// Converts the bundle at `bundlePath` and everything nested in it, then signs it.
+    private static func convertBundle(_ bundlePath: String) throws {
+        for nested in try nestedBundles(of: bundlePath) {
+            try convertBundle(nested)
+        }
+        for dylib in try nestedDylibs(of: bundlePath) {
+            try CRCMacho.convertMacho(dylib)
+        }
+
+        let infoPlistPath = bundlePath + "/Info.plist"
+        let executable = try bundleExecutable(bundlePath, infoPlistPath: infoPlistPath)
+        try CRCMacho.convertMacho(bundlePath + "/" + executable, sign: false)
+        if fileManager.fileExists(atPath: infoPlistPath) {
+            try CRCInfoPlist.convertInfoPlist(infoPlistPath)
+        }
+
+        let provisionPath = bundlePath + "/embedded.mobileprovision"
+        if fileManager.fileExists(atPath: provisionPath) {
+            try fileManager.removeItem(atPath: provisionPath)
+        }
+
+        try CRCShell.signBundle(URL(fileURLWithPath: bundlePath))
+    }
+
+    /// Bundles directly nested in `bundlePath` that need their own conversion and seal.
+    private static func nestedBundles(of bundlePath: String) throws -> [String] {
+        let locations: [(dir: String, suffix: String)] = [
+            ("Frameworks", ".framework"),
+            ("PlugIns", ".appex"),
+            ("Extensions", ".appex"),
+        ]
+        var result: [String] = []
+        for location in locations {
+            let dir = bundlePath + "/" + location.dir
+            guard isDirectory(dir) else { continue }
+            result += try fileManager.contentsOfDirectory(atPath: dir)
+                .filter { $0.hasSuffix(location.suffix) }
+                .sorted()
+                .map { dir + "/" + $0 }
+        }
+        return result
+    }
+
+    /// Loose dylibs in the bundle's `Frameworks` directory (e.g. Swift runtime libraries).
+    private static func nestedDylibs(of bundlePath: String) throws -> [String] {
+        let dir = bundlePath + "/Frameworks"
+        guard isDirectory(dir) else { return [] }
+        return try fileManager.contentsOfDirectory(atPath: dir)
+            .filter { $0.hasSuffix(".dylib") }
+            .sorted()
+            .map { dir + "/" + $0 }
+    }
+
+    /// The bundle's main executable: `CFBundleExecutable`, or the bundle name without
+    /// its extension when the plist does not say.
+    private static func bundleExecutable(_ bundlePath: String, infoPlistPath: String) throws -> String {
+        var executable = ""
+        if fileManager.fileExists(atPath: infoPlistPath) {
+            executable = CRCInfoPlist(contentsOf: URL(fileURLWithPath: infoPlistPath)).executableName
+        }
+        if executable.isEmpty {
+            executable = URL(fileURLWithPath: bundlePath).deletingPathExtension().lastPathComponent
+        }
+        guard fileManager.fileExists(atPath: bundlePath + "/" + executable) else {
+            throw "Executable '\(executable)' not found in \(bundlePath)"
+        }
+        return executable
+    }
+
+    private static func isDirectory(_ path: String) -> Bool {
+        var isDir: ObjCBool = false
+        return fileManager.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
     }
 }

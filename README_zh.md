@@ -20,6 +20,10 @@ Circe input.a output.a
 Circe path/to/ipa_directory
 ```
 
+IPA 模式会递归处理每个 bundle（app 本身、`Frameworks/*.framework`、`Frameworks/*.dylib`、
+`PlugIns/*.appex`、`Extensions/*.appex` 以及 extension 内嵌的 Frameworks），删除
+`embedded.mobileprovision`，并由内向外逐层 ad-hoc 重签。entitlements 不保留。
+
 ## Bazel 集成
 
 通过 bzlmod 引入：
