@@ -41,6 +41,12 @@ class CRCShell: ObservableObject {
     static func signMacho(_ binary: URL) throws {
         try run("/usr/bin/codesign", "-fs-", binary.path)
     }
+
+    /// Ad-hoc signs a bundle directory (`.app` / `.appex` / `.framework`), sealing its
+    /// resources. Nested bundles must already be signed.
+    static func signBundle(_ bundle: URL) throws {
+        try run("/usr/bin/codesign", "--force", "--sign", "-", "--timestamp=none", bundle.path)
+    }
 }
 
 extension String: Error { }
